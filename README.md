@@ -39,7 +39,7 @@ External brightness starts as DDC/CI VCP `0x10`. A failed Get VCP does not block
 - Apple Silicon: private `IOAVService` I2C on the external `DCPAVServiceProxy`, the same route MonitorControl and m1ddc use. On the Mi Monitor attached to this Mac, that service answers EDID but not VCP `0x10`, including chip `0xB7` and a 200 ms reply wait, so Dimmer stays on software brightness.
 - Intel: public `IOI2C` on the display framebuffer. This path is compiled in and was not run on hardware here.
 
-Power uses VCP `0xD6` (`0x01` on, `0x04` off) when the display is not the one hosting the menu bar. Turning off the menu-bar display over DDC would hide the menu, so that case disconnects the display with `CGSConfigureDisplayEnabled` instead. The same CoreGraphics call is the fallback when a DDC power write fails. The display stays in the menu as **Turn On**. Software disconnect is undone on Quit. A crash or force-quit can leave that display disconnected until you reconnect the cable, change it in System Settings → Displays, or log out. The last remaining display cannot be turned off.
+The built-in display has no DDC power control. Turn Off disconnects it with `CGSConfigureDisplayEnabled`, and Turn On uses the same call. External displays still try VCP `0xD6` (`0x01` on, `0x04` off) when they are not hosting the menu bar. Turning off the menu-bar display, or a failed DDC power write, uses that CoreGraphics disconnect instead. The display stays in the menu as **Turn On**. **Turn Off** is disabled when that display is the only one still on. Software disconnect is undone on Quit. A crash or force-quit can leave a display disconnected until you reconnect the cable, change it in System Settings → Displays, or log out.
 
 ## Credits
 

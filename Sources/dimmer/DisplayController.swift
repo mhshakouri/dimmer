@@ -154,7 +154,7 @@ final class DisplayController {
     }
 
     func togglePower(id: CGDirectDisplayID) {
-        guard let index = displays.firstIndex(where: { $0.id == id }), !displays[index].isBuiltin else { return }
+        guard let index = displays.firstIndex(where: { $0.id == id }) else { return }
         if displays[index].power == .on {
             powerOff(index: index)
         } else {
@@ -163,8 +163,10 @@ final class DisplayController {
     }
 
     func canTurnOff(_ display: DisplayState) -> Bool {
-        guard !display.isBuiltin, display.power == .on else { return false }
-        return NSScreen.screens.contains { $0.displayID != display.id }
+        guard display.power == .on else { return false }
+        let anotherOn = displays.contains { $0.id != display.id && $0.power == .on }
+        let anotherScreen = NSScreen.screens.contains { $0.displayID != display.id }
+        return anotherOn && anotherScreen
     }
 
     func restoreSoftwareDisabled() {
@@ -227,7 +229,8 @@ final class DisplayController {
         let id = displays[index].id
         guard canTurnOff(displays[index]) else { return }
         let hostsMenuBar = CGMainDisplayID() == id
-        if !hostsMenuBar, writeVCP(displays[index], command: VCP.powerMode, value: VCP.powerOff) {
+        if !displays[index].isBuiltin && !hostsMenuBar,
+           writeVCP(displays[index], command: VCP.powerMode, value: VCP.powerOff) {
             displays[index].power = .ddcOff
             return
         }
@@ -325,7 +328,6 @@ final class DisplayController {
     }
 
     private func setSoftwareEnabled(_ displayID: CGDirectDisplayID, enabled: Bool) -> Bool {
-        guard CGDisplayIsBuiltin(displayID) == 0 else { return false }
         if !enabled && !NSScreen.screens.contains(where: { $0.displayID != displayID }) {
             return false
         }

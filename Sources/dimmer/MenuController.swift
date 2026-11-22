@@ -56,14 +56,13 @@ final class MenuController: NSObject, NSMenuDelegate {
                 menu.addItem(modeItem)
             }
 
-            if !display.isBuiltin && (display.power != .on || displays.canTurnOff(display)) {
-                let title = display.power == .on ? "Turn Off" : "Turn On"
-                let power = NSMenuItem(title: title, action: #selector(togglePower(_:)), keyEquivalent: "")
-                power.target = self
-                power.representedObject = NSNumber(value: display.id)
-                power.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
-                menu.addItem(power)
-            }
+            let title = display.power == .on ? "Turn Off" : "Turn On"
+            let power = NSMenuItem(title: title, action: #selector(togglePower(_:)), keyEquivalent: "")
+            power.target = self
+            power.representedObject = NSNumber(value: display.id)
+            power.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
+            power.isEnabled = display.power != .on || displays.canTurnOff(display)
+            menu.addItem(power)
             menu.addItem(.separator())
         }
 
