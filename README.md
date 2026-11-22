@@ -1,0 +1,45 @@
+# Dimmer
+
+Menu-bar control for external displays. Brightness keys follow the pointer. There is no Dock icon.
+
+## Build and run
+
+Requires the Swift toolchain from Xcode or the Command Line Tools, on macOS 14 or later. Apple Silicon is the tested target.
+
+```sh
+swift build -c release
+./scripts/make-app.sh
+open Dimmer.app
+```
+
+`scripts/make-app.sh` builds the release binary, wraps it in `Dimmer.app` (`LSUIElement`), and ad-hoc signs it so macOS can remember Accessibility permission. The signature changes on every rebuild, so Accessibility has to be granted again after a rebuild.
+
+Quit from the menu. That also restores a display Dimmer disconnected in software.
+
+## Accessibility
+
+Brightness keys are delivered as media-key events. Dimmer installs a `CGEvent` tap on `NSEvent` system-defined events and watches `NX_KEYTYPE_BRIGHTNESS_UP` / `NX_KEYTYPE_BRIGHTNESS_DOWN`.
+
+macOS only delivers that tap to clients with Accessibility permission. On first launch Dimmer asks for it (System Settings → Privacy & Security → Accessibility). Until it is granted, the menu still lists displays, the slider, and power, but the keys are left alone.
+
+If the pointer is on the built-in display, the event is not swallowed and macOS keeps handling it. If the pointer is on an external display, Dimmer changes that display and shows a brightness HUD there. Steps are 1/16 of the range, same as the macOS brightness keys. Hold Shift and Option for single-step changes.
+
+## Displays
+
+External brightness is DDC/CI VCP `0x10`. The monitor has to answer DDC/CI. A Get VCP reply of empty bytes means the panel did not answer (DDC/CI is often a switch in the monitor's own menu). The slider and keys still send Set VCP, and the HUD shows the level Dimmer asked for.
+
+- Apple Silicon: private `IOAVService` I2C on the external `DCPAVServiceProxy`, the same route MonitorControl and m1ddc use.
+- Intel: public `IOI2C` on the display framebuffer. This path is compiled in and was not run on hardware here.
+
+Power uses VCP `0xD6` (`0x01` on, `0x04` off) when the display is not the one hosting the menu bar. Turning off the menu-bar display over DDC would hide the menu, so that case disconnects the display with `CGSConfigureDisplayEnabled` instead. The same CoreGraphics call is the fallback when a DDC power write fails. The display stays in the menu as **Turn On**. Software disconnect is undone on Quit. A crash or force-quit can leave that display disconnected until you reconnect the cable, change it in System Settings → Displays, or log out. The last remaining display cannot be turned off.
+
+## Credits
+
+Apple Silicon DDC/CI packet layout, checksum, and retry timing in `Sources/dimmer/DDC.swift` are adapted from [MonitorControl](https://github.com/MonitorControl/MonitorControl) `Arm64DDC.swift` (MIT). The license is in `LICENSES/MonitorControl-MIT.txt`.
+
+Also used as references, with no source copied:
+
+- [m1ddc](https://github.com/waydabber/m1ddc) (MIT) — `IOAVService` DDC/CI on Apple Silicon.
+- [ddcctl](https://github.com/kfix/ddcctl) (GPL-3) — Intel framebuffer I2C. Dimmer's Intel path is written against the public `IOI2CInterface` API and the VESA DDC/CI packet, not from ddcctl source.
+
+Nothing here comes from BetterDisplay or any other closed-source app.
