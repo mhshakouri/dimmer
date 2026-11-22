@@ -26,7 +26,7 @@ If the pointer is on the built-in display, the event is not swallowed and macOS 
 
 ## Displays
 
-External brightness is DDC/CI VCP `0x10`. The monitor has to answer DDC/CI. A Get VCP reply of empty bytes means the panel did not answer (DDC/CI is often a switch in the monitor's own menu). The slider and keys still send Set VCP, and the HUD shows the level Dimmer asked for.
+External brightness starts as DDC/CI VCP `0x10`. A failed Get VCP does not block Set VCP: Dimmer remembers the last level and keeps sending it. If Get VCP never returns a value, Dimmer switches that display to software brightness (the display's gamma table, scaled the way MonitorControl does) and says **Switch to DDC Brightness** in the menu. The other way around is **Switch to Software Brightness**. Software zero stays dim rather than black, so it is separate from Turn Off. Quit restores the original gamma table.
 
 - Apple Silicon: private `IOAVService` I2C on the external `DCPAVServiceProxy`, the same route MonitorControl and m1ddc use.
 - Intel: public `IOI2C` on the display framebuffer. This path is compiled in and was not run on hardware here.
@@ -35,7 +35,7 @@ Power uses VCP `0xD6` (`0x01` on, `0x04` off) when the display is not the one ho
 
 ## Credits
 
-Apple Silicon DDC/CI packet layout, checksum, and retry timing in `Sources/dimmer/DDC.swift` are adapted from [MonitorControl](https://github.com/MonitorControl/MonitorControl) `Arm64DDC.swift` (MIT). The license is in `LICENSES/MonitorControl-MIT.txt`.
+Apple Silicon DDC/CI packet layout, checksum, and retry timing in `Sources/dimmer/DDC.swift`, and the software-brightness gamma scaling in `Sources/dimmer/SoftwareBrightness.swift`, are adapted from [MonitorControl](https://github.com/MonitorControl/MonitorControl) (MIT). The license is in `LICENSES/MonitorControl-MIT.txt`.
 
 Also used as references, with no source copied:
 

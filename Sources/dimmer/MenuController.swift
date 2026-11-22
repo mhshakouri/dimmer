@@ -31,7 +31,6 @@ final class MenuController: NSObject, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         displays.refresh(forceServices: false)
-        displays.readAllBrightness()
         populate(menu)
     }
 
@@ -43,15 +42,18 @@ final class MenuController: NSObject, NSMenuDelegate {
             menu.addItem(header)
 
             if !display.isBuiltin && display.power == .on {
-                let maxValue = max(display.maxBrightness, 1)
-                let value = display.brightness ?? maxValue / 2
-                let row = SliderRow(value: Double(value), maximum: Double(maxValue))
+                let row = SliderRow(value: display.level * 100, maximum: 100)
                 row.onChange = { [displays] newValue in
-                    displays.setBrightness(id: display.id, value: UInt16(newValue.rounded()))
+                    displays.setBrightness(id: display.id, fraction: newValue / 100)
                 }
                 let sliderItem = NSMenuItem()
                 sliderItem.view = row
                 menu.addItem(sliderItem)
+                let title = display.mode == .software ? "Switch to DDC Brightness" : "Switch to Software Brightness"
+                let modeItem = NSMenuItem(title: title, action: #selector(toggleBrightnessMode(_:)), keyEquivalent: "")
+                modeItem.target = self
+                modeItem.representedObject = NSNumber(value: display.id)
+                menu.addItem(modeItem)
             }
 
             if !display.isBuiltin && (display.power != .on || displays.canTurnOff(display)) {
@@ -86,6 +88,11 @@ final class MenuController: NSObject, NSMenuDelegate {
         let quit = NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         menu.addItem(quit)
+    }
+
+    @objc private func toggleBrightnessMode(_ sender: NSMenuItem) {
+        guard let number = sender.representedObject as? NSNumber else { return }
+        displays.toggleBrightnessMode(id: CGDirectDisplayID(number.uint32Value))
     }
 
     @objc private func togglePower(_ sender: NSMenuItem) {

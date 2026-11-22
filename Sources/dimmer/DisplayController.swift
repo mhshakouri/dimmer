@@ -1,6 +1,11 @@
 import AppKit
 import CoreGraphics
 
+enum BrightnessMode {
+    case ddc
+    case software
+}
+
 struct DisplayState {
     enum Power {
         case on
@@ -15,9 +20,15 @@ struct DisplayState {
     var productID: UInt32
     var serial: UInt32
     var service: CFTypeRef?
-    var brightness: UInt16?
+    var level: Double
     var maxBrightness: UInt16
+    var mode: BrightnessMode
+    var ddcResponded: Bool?
     var power: Power
+
+    var identity: String {
+        "\(vendorID)-\(productID)-\(serial)-\(name)"
+    }
 }
 
 extension NSScreen {
@@ -33,25 +44,37 @@ final class DisplayController {
     private var services: [ExternalAVService] = []
     private var sliderFlush: [CGDirectDisplayID: DispatchWorkItem] = [:]
     private let hud = BrightnessHUD()
+    private let gamma = SoftwareBrightness()
     private let ddcLock = NSLock()
     private var observing = false
+    private let defaults = UserDefaults.standard
 
     func refresh(forceServices: Bool) {
         let online = NSScreen.screens.map { screen -> DisplayState in
             let id = screen.displayID
             let builtin = CGDisplayIsBuiltin(id) != 0
-            return DisplayState(
+            let name = builtin ? "Built-in Display" : screen.localizedName
+            var draft = DisplayState(
                 id: id,
-                name: builtin ? "Built-in Display" : screen.localizedName,
+                name: name,
                 isBuiltin: builtin,
                 vendorID: CGDisplayVendorNumber(id),
                 productID: CGDisplayModelNumber(id),
                 serial: CGDisplaySerialNumber(id),
                 service: nil,
-                brightness: nil,
+                level: 1,
                 maxBrightness: 100,
+                mode: .ddc,
+                ddcResponded: nil,
                 power: .on
             )
+            if let saved = savedLevel(draft) {
+                draft.level = saved
+            }
+            if let savedMode = savedMode(draft) {
+                draft.mode = savedMode
+            }
+            return draft
         }
 
         var next: [DisplayState] = []
@@ -59,8 +82,10 @@ final class DisplayController {
         for var display in online {
             seen.insert(display.id)
             if let existing = displays.first(where: { $0.id == display.id }) {
-                display.brightness = existing.brightness
+                display.level = existing.level
                 display.maxBrightness = existing.maxBrightness == 0 ? 100 : existing.maxBrightness
+                display.mode = existing.mode
+                display.ddcResponded = existing.ddcResponded
                 display.service = existing.service
                 display.power = existing.power == .softwareOff ? DisplayState.Power.on : existing.power
             }
@@ -77,6 +102,7 @@ final class DisplayController {
             DebugLog.line("av services \(services.count)")
         }
         assignServices()
+        applyBrightness()
     }
 
     func observeConfiguration() {
@@ -92,51 +118,39 @@ final class DisplayController {
         }, pointer)
     }
 
-    func readAllBrightness() {
-        for index in displays.indices where !displays[index].isBuiltin && displays[index].power == .on {
-            guard let reading = readVCP(displays[index], command: VCP.brightness) else { continue }
-            displays[index].brightness = reading.current
-            displays[index].maxBrightness = reading.max
-        }
-    }
-
     func adjustBrightness(id: CGDirectDisplayID, direction: Int, fine: Bool) {
         guard let index = displays.firstIndex(where: { $0.id == id }), !displays[index].isBuiltin else { return }
-        if displays[index].brightness == nil {
-            if let reading = readVCP(displays[index], command: VCP.brightness) {
-                displays[index].brightness = reading.current
-                displays[index].maxBrightness = reading.max
-            }
-        }
-        let maxValue = displays[index].maxBrightness == 0 ? 100 : displays[index].maxBrightness
-        let current = displays[index].brightness ?? maxValue / 2
-        let step: UInt16 = fine ? 1 : max(1, maxValue / 16)
-        let next: UInt16
-        if direction > 0 {
-            next = current >= maxValue ? maxValue : min(maxValue, current &+ step)
-        } else if current <= step {
-            next = 0
-        } else {
-            next = current - step
-        }
-        guard writeVCP(displays[index], command: VCP.brightness, value: next) else { return }
-        displays[index].brightness = next
-        displays[index].maxBrightness = maxValue
-        showHUD(id: id, value: next, max: maxValue)
+        let step = fine ? (1.0 / 64) : (1.0 / 16)
+        let next = min(1, max(0, displays[index].level + Double(direction) * step))
+        commitLevel(index: index, level: next)
     }
 
-    func setBrightness(id: CGDirectDisplayID, value: UInt16) {
+    func setBrightness(id: CGDirectDisplayID, fraction: Double) {
         guard let index = displays.firstIndex(where: { $0.id == id }), !displays[index].isBuiltin else { return }
-        let maxValue = max(displays[index].maxBrightness, 1)
-        let clamped = min(value, maxValue)
-        displays[index].brightness = clamped
-        showHUD(id: id, value: clamped, max: maxValue)
+        let next = min(1, max(0, fraction))
+        displays[index].level = next
+        saveLevel(displays[index])
+        showHUD(id: id, fraction: next)
         sliderFlush[id]?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.commitBrightness(id: id)
+            guard let self, let index = self.displays.firstIndex(where: { $0.id == id }) else { return }
+            self.apply(index: index)
         }
         sliderFlush[id] = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: work)
+    }
+
+    func toggleBrightnessMode(id: CGDirectDisplayID) {
+        guard let index = displays.firstIndex(where: { $0.id == id }), !displays[index].isBuiltin else { return }
+        if displays[index].mode == .software {
+            displays[index].mode = .ddc
+            gamma.restore(displayID: id)
+        } else {
+            displays[index].mode = .software
+        }
+        saveMode(displays[index])
+        apply(index: index)
+        DebugLog.line("\(displays[index].name) brightness mode \(displays[index].mode)")
     }
 
     func togglePower(id: CGDirectDisplayID) {
@@ -157,12 +171,56 @@ final class DisplayController {
         for display in displays where display.power == .softwareOff {
             _ = setSoftwareEnabled(display.id, enabled: true)
         }
+        gamma.restoreAll()
     }
 
-    private func commitBrightness(id: CGDirectDisplayID) {
-        guard let index = displays.firstIndex(where: { $0.id == id }),
-              let value = displays[index].brightness else { return }
-        _ = writeVCP(displays[index], command: VCP.brightness, value: value)
+    private func commitLevel(index: Int, level: Double) {
+        displays[index].level = level
+        saveLevel(displays[index])
+        apply(index: index)
+        showHUD(id: displays[index].id, fraction: level)
+    }
+
+    private func applyBrightness() {
+        for index in displays.indices where !displays[index].isBuiltin && displays[index].power == .on {
+            if displays[index].ddcResponded == nil {
+                probeDDC(index: index)
+            }
+            apply(index: index)
+        }
+    }
+
+    private func probeDDC(index: Int) {
+        guard savedMode(displays[index]) == nil else {
+            displays[index].ddcResponded = displays[index].mode == .ddc
+            return
+        }
+        if let reading = readVCP(displays[index], command: VCP.brightness), reading.max > 0 {
+            displays[index].ddcResponded = true
+            displays[index].mode = .ddc
+            displays[index].maxBrightness = reading.max
+            if savedLevel(displays[index]) == nil {
+                displays[index].level = min(1, Double(reading.current) / Double(reading.max))
+            }
+            DebugLog.line("\(displays[index].name) DDC brightness \(reading.current)/\(reading.max)")
+            return
+        }
+        displays[index].ddcResponded = false
+        displays[index].mode = .software
+        DebugLog.line("\(displays[index].name) DDC read failed, using software brightness")
+    }
+
+    private func apply(index: Int) {
+        let display = displays[index]
+        guard !display.isBuiltin, display.power == .on else { return }
+        if display.mode == .software {
+            gamma.set(displayID: display.id, fraction: display.level)
+            return
+        }
+        gamma.restore(displayID: display.id)
+        let maxValue = max(display.maxBrightness, 1)
+        let value = UInt16((display.level * Double(maxValue)).rounded())
+        _ = writeVCP(display, command: VCP.brightness, value: min(value, maxValue))
     }
 
     private func powerOff(index: Int) {
@@ -191,10 +249,31 @@ final class DisplayController {
         displays[index].power = .on
     }
 
-    private func showHUD(id: CGDirectDisplayID, value: UInt16, max: UInt16) {
+    private func showHUD(id: CGDirectDisplayID, fraction: Double) {
         guard let screen = NSScreen.screens.first(where: { $0.displayID == id }) else { return }
-        let range = Swift.max(max, 1)
-        hud.show(fraction: Double(value) / Double(range), on: screen)
+        hud.show(fraction: fraction, on: screen)
+    }
+
+    private func savedLevel(_ display: DisplayState) -> Double? {
+        let key = "level." + display.identity
+        guard defaults.object(forKey: key) != nil else { return nil }
+        return min(1, max(0, defaults.double(forKey: key)))
+    }
+
+    private func saveLevel(_ display: DisplayState) {
+        defaults.set(display.level, forKey: "level." + display.identity)
+    }
+
+    private func savedMode(_ display: DisplayState) -> BrightnessMode? {
+        switch defaults.string(forKey: "mode." + display.identity) {
+        case "ddc": return .ddc
+        case "software": return .software
+        default: return nil
+        }
+    }
+
+    private func saveMode(_ display: DisplayState) {
+        defaults.set(display.mode == .ddc ? "ddc" : "software", forKey: "mode." + display.identity)
     }
 
     private func readVCP(_ display: DisplayState, command: UInt8) -> VCPReading? {
