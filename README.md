@@ -14,7 +14,15 @@ open Dimmer.app
 
 `scripts/make-app.sh` builds the release binary, wraps it in `Dimmer.app` (`LSUIElement`), and ad-hoc signs it so macOS can remember Accessibility permission. The signature changes on every rebuild, so Accessibility has to be granted again after a rebuild.
 
-Quit from the menu. That also restores a display Dimmer disconnected in software.
+```sh
+./scripts/make-dmg.sh
+```
+
+That builds the app and writes `Dimmer.dmg`. Open the disk image and drag Dimmer onto the Applications folder.
+
+The app is ad-hoc signed and not notarized, so Gatekeeper blocks the first launch. Right-click `Dimmer.app` and choose Open, or allow it under System Settings → Privacy & Security → Open Anyway. After that, enable Dimmer under Accessibility.
+
+Quit from the menu. That also restores a display Dimmer disconnected in software, and restores the original gamma table.
 
 ## Accessibility
 
@@ -28,7 +36,7 @@ If the pointer is on the built-in display, the event is not swallowed and macOS 
 
 External brightness starts as DDC/CI VCP `0x10`. A failed Get VCP does not block Set VCP: Dimmer remembers the last level and keeps sending it. If Get VCP never returns a value, Dimmer switches that display to software brightness (the display's gamma table, scaled the way MonitorControl does) and says **Switch to DDC Brightness** in the menu. The other way around is **Switch to Software Brightness**. Software zero stays dim rather than black, so it is separate from Turn Off. Quit restores the original gamma table.
 
-- Apple Silicon: private `IOAVService` I2C on the external `DCPAVServiceProxy`, the same route MonitorControl and m1ddc use.
+- Apple Silicon: private `IOAVService` I2C on the external `DCPAVServiceProxy`, the same route MonitorControl and m1ddc use. On the Mi Monitor attached to this Mac, that service answers EDID but not VCP `0x10`, including chip `0xB7` and a 200 ms reply wait, so Dimmer stays on software brightness.
 - Intel: public `IOI2C` on the display framebuffer. This path is compiled in and was not run on hardware here.
 
 Power uses VCP `0xD6` (`0x01` on, `0x04` off) when the display is not the one hosting the menu bar. Turning off the menu-bar display over DDC would hide the menu, so that case disconnects the display with `CGSConfigureDisplayEnabled` instead. The same CoreGraphics call is the fallback when a DDC power write fails. The display stays in the menu as **Turn On**. Software disconnect is undone on Quit. A crash or force-quit can leave that display disconnected until you reconnect the cable, change it in System Settings → Displays, or log out. The last remaining display cannot be turned off.

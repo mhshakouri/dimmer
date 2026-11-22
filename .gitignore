@@ -1,5 +1,6 @@
 .build/
 .swiftpm/
 Dimmer.app
+Dimmer.dmg
 .DS_Store
 .verify/
