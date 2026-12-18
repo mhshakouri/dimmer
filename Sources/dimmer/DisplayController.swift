@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import IOKit
 
 enum BrightnessMode {
@@ -49,16 +50,19 @@ final class DisplayController {
     private let ddcLock = NSLock()
     private var observing = false
     private let defaults = UserDefaults.standard
-    /// Display ids CoreGraphics reported as removed. Cleared if the display comes back.
+    private let builtinIDKey = "builtin.id"
+    /// External ids CoreGraphics reported as removed. Cleared if the display comes back.
+    /// The built-in panel is never stored here: disabling it also posts a remove event.
     private var removedIDs = Set<CGDirectDisplayID>()
-    /// Built-in ids we already tried to wake for the current "no external left" state.
-    private var suppressedWakeIDs = Set<CGDirectDisplayID>()
-    private var lidWakeTimer: Timer?
+    private var watchdog: Timer?
+    private var sleepWakeInFlight = false
+    private var lastSleepWake = Date.distantPast
 
     func refresh(forceServices: Bool) {
-        let online = NSScreen.screens.map { screen -> DisplayState in
+        let online = NSScreen.screens.compactMap { screen -> DisplayState? in
             let id = screen.displayID
-            let builtin = CGDisplayIsBuiltin(id) != 0
+            if DisplaySlot(id).isVirtual { return nil }
+            let builtin = CGDisplayIsBuiltin(id) == 1
             let name = builtin ? "Built-in Display" : screen.localizedName
             var draft = DisplayState(
                 id: id,
@@ -98,10 +102,24 @@ final class DisplayController {
                 display.service = existing.service
                 display.power = existing.power == .softwareOff ? DisplayState.Power.on : existing.power
             }
+            if display.isBuiltin {
+                rememberBuiltin(display.id)
+            }
             next.append(display)
         }
-        for existing in displays where !seen.contains(existing.id) && existing.power != .on && !removedIDs.contains(existing.id) {
+        for existing in displays where !seen.contains(existing.id) && existing.power != .on && (existing.isBuiltin || !removedIDs.contains(existing.id)) {
             next.append(existing)
+        }
+        let slots = DisplayList.slots()
+        for slot in slots where slot.isBuiltin {
+            rememberBuiltin(slot.id)
+        }
+        if !next.contains(where: \.isBuiltin) {
+            if let slot = slots.first(where: \.isBuiltin) {
+                next.append(builtinEntry(id: slot.id, power: slot.isActive ? .on : .softwareOff))
+            } else if let id = rememberedBuiltinID {
+                next.append(builtinEntry(id: id, power: .softwareOff))
+            }
         }
         displays = next
 
@@ -112,10 +130,12 @@ final class DisplayController {
         }
         assignServices()
         applyBrightness()
-        wakeBuiltinIfNoExternalRemains()
+        restoreBuiltinIfStranded(allowSleepWake: false)
     }
 
     func noteDisplayRemoved(_ id: CGDirectDisplayID) {
+        // Disabling the built-in panel posts the same remove flag as an unplug.
+        guard CGDisplayIsBuiltin(id) != 1 else { return }
         removedIDs.insert(id)
     }
 
@@ -127,6 +147,11 @@ final class DisplayController {
             guard let userInfo, !flags.contains(.beginConfigurationFlag) else { return }
             let controller = Unmanaged<DisplayController>.fromOpaque(userInfo).takeUnretainedValue()
             let removed = flags.contains(.removeFlag)
+            // Enable before this callback returns. After an unplug the built-in id
+            // stays valid only for a moment, and a virtual display is what remains.
+            if removed {
+                controller.restoreBuiltinIfStranded(allowSleepWake: false)
+            }
             DispatchQueue.main.async {
                 if removed {
                     controller.noteDisplayRemoved(display)
@@ -134,6 +159,13 @@ final class DisplayController {
                 controller.refresh(forceServices: true)
             }
         }, pointer)
+        watchdog?.invalidate()
+        watchdog = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.restoreBuiltinIfStranded(allowSleepWake: true) {
+                self.refresh(forceServices: false)
+            }
+        }
     }
 
     func adjustBrightness(id: CGDirectDisplayID, direction: Int, fine: Bool) {
@@ -243,52 +275,113 @@ final class DisplayController {
         _ = writeVCP(display, command: VCP.brightness, value: min(value, maxValue))
     }
 
-    /// When every external display is gone and the built-in panel is still off, turn it back on.
-    /// A display Dimmer itself switched off still counts as attached until CoreGraphics removes it.
-    private func wakeBuiltinIfNoExternalRemains() {
-        let present = coreGraphicsDisplayIDs()
-        let externalRemains = displays.contains { display in
-            guard !display.isBuiltin, !removedIDs.contains(display.id) else { return false }
-            if display.power != .on { return true }
-            return present.contains(display.id)
+    /// Turns the built-in panel on when no real display is lit.
+    /// Returns true when an enable was submitted.
+    @discardableResult
+    private func restoreBuiltinIfStranded(allowSleepWake: Bool) -> Bool {
+        let slots = DisplayList.slots()
+        for slot in slots where slot.isBuiltin {
+            rememberBuiltin(slot.id)
         }
-        guard !externalRemains else {
-            suppressedWakeIDs.removeAll()
-            lidWakeTimer?.invalidate()
-            lidWakeTimer = nil
-            return
-        }
-        guard let index = displays.firstIndex(where: { $0.isBuiltin && $0.power != .on }) else {
-            lidWakeTimer?.invalidate()
-            lidWakeTimer = nil
-            return
-        }
-        let id = displays[index].id
-        guard !suppressedWakeIDs.contains(id) else { return }
-        if lidIsClosed() {
-            scheduleLidWake()
+        guard !slots.contains(where: \.isLit) else { return false }
+        guard !lidIsClosed() else {
             DebugLog.line("built-in display stays off until the lid opens")
-            return
+            return false
         }
-        DebugLog.line("no external displays remain, turning built-in display on")
-        powerOn(index: index)
-        if displays[index].id == id, displays[index].power != .on {
-            suppressedWakeIDs.insert(id)
+        var ids: [CGDirectDisplayID] = []
+        if let slot = slots.first(where: { $0.isBuiltin && !$0.isActive }) {
+            ids.append(slot.id)
+        }
+        if let remembered = rememberedBuiltinID, !ids.contains(remembered) {
+            ids.append(remembered)
+        }
+        guard !ids.isEmpty else { return false }
+        DebugLog.line("no real display is lit, turning built-in display on \(ids)")
+        forceEnable(ids)
+        guard allowSleepWake else { return true }
+        let after = DisplayList.slots()
+        let builtinBack = after.contains { $0.isBuiltin && $0.isActive }
+        if !builtinBack && !after.contains(where: \.isLit) && !after.contains(where: \.isBuiltin) {
+            scheduleSleepWake()
+        }
+        return true
+    }
+
+    private func scheduleSleepWake() {
+        guard !sleepWakeInFlight else { return }
+        guard Date().timeIntervalSince(lastSleepWake) > 30 else { return }
+        guard !lidIsClosed() else { return }
+        sleepWakeInFlight = true
+        lastSleepWake = Date()
+        DebugLog.line("built-in display id is gone, sleeping and waking displays")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.sleepWakeDisplays()
+            DispatchQueue.main.async {
+                self?.sleepWakeInFlight = false
+                self?.refresh(forceServices: true)
+            }
         }
     }
 
-    private func scheduleLidWake() {
-        guard lidWakeTimer == nil else { return }
-        lidWakeTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
-            guard let self else {
-                timer.invalidate()
-                return
-            }
-            guard !self.lidIsClosed() else { return }
-            timer.invalidate()
-            self.lidWakeTimer = nil
-            self.wakeBuiltinIfNoExternalRemains()
+    /// Display ids are already invalid in this state. A power cycle is what brings the panel back.
+    private func sleepWakeDisplays() {
+        func run(_ path: String, _ args: [String]) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: path)
+            process.arguments = args
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try? process.run()
+            process.waitUntilExit()
         }
+        run("/usr/bin/pmset", ["displaysleepnow"])
+        Thread.sleep(forTimeInterval: 3)
+        run("/usr/bin/caffeinate", ["-u", "-t", "2"])
+    }
+
+    private func forceEnable(_ ids: [CGDirectDisplayID]) {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return }
+        var armed = false
+        for id in ids where id != 0 {
+            if CGSConfigureDisplayEnabled(config, id, true) == .success {
+                armed = true
+            }
+        }
+        guard armed else {
+            CGCancelDisplayConfiguration(config)
+            return
+        }
+        // The commit often returns an error after the panel is already back on.
+        _ = CGCompleteDisplayConfiguration(config, .forSession)
+    }
+
+    private var rememberedBuiltinID: CGDirectDisplayID? {
+        let value = defaults.integer(forKey: builtinIDKey)
+        guard value > 0 else { return nil }
+        return CGDirectDisplayID(value)
+    }
+
+    private func rememberBuiltin(_ id: CGDirectDisplayID) {
+        guard id != 0, CGDisplayIsBuiltin(id) == 1 else { return }
+        defaults.set(Int(id), forKey: builtinIDKey)
+    }
+
+    private func builtinEntry(id: CGDirectDisplayID, power: DisplayState.Power) -> DisplayState {
+        DisplayState(
+            id: id,
+            name: "Built-in Display",
+            isBuiltin: true,
+            vendorID: CGDisplayVendorNumber(id),
+            productID: CGDisplayModelNumber(id),
+            serial: CGDisplaySerialNumber(id),
+            service: nil,
+            level: 1,
+            maxBrightness: 100,
+            mode: .ddc,
+            ddcResponded: nil,
+            power: power
+        )
     }
 
     private func lidIsClosed() -> Bool {
@@ -301,7 +394,10 @@ final class DisplayController {
             kCFAllocatorDefault,
             0
         ) else { return false }
-        let value = raw.takeRetainedValue() as AnyObject
+        let value = raw.takeRetainedValue()
+        if CFGetTypeID(value) == CFBooleanGetTypeID() {
+            return CFBooleanGetValue(unsafeBitCast(value, to: CFBoolean.self))
+        }
         guard let number = value as? NSNumber else { return false }
         return number.intValue != 0
     }
@@ -333,6 +429,9 @@ final class DisplayController {
             return
         }
         displays[index].power = .softwareOff
+        if displays[index].isBuiltin {
+            rememberBuiltin(id)
+        }
         if !setSoftwareEnabled(id, enabled: false) {
             displays[index].power = .on
         }
@@ -448,3 +547,81 @@ func CGSConfigureDisplayEnabled(
     _ display: CGDirectDisplayID,
     _ enabled: Bool
 ) -> CGError
+
+/// One CoreGraphics display slot, including a panel Dimmer has switched off.
+private struct DisplaySlot {
+    static let virtualVendor: UInt32 = 0x756e6b6e // "unkn"
+    static let virtualModel: UInt32 = 0x76697274 // "virt"
+
+    var id: CGDirectDisplayID
+    var isBuiltin: Bool
+    var isActive: Bool
+    var isOnline: Bool
+    var isAsleep: Bool
+    var width: Int
+    var vendor: UInt32
+    var model: UInt32
+
+    init(_ id: CGDirectDisplayID) {
+        self.id = id
+        // These queries return 0xFFFFFFFF for an invalid id, so only an exact 1 counts.
+        isBuiltin = CGDisplayIsBuiltin(id) == 1
+        isActive = CGDisplayIsActive(id) == 1
+        isOnline = CGDisplayIsOnline(id) == 1
+        isAsleep = CGDisplayIsAsleep(id) == 1
+        width = Int(CGDisplayPixelsWide(id))
+        vendor = CGDisplayVendorNumber(id)
+        model = CGDisplayModelNumber(id)
+    }
+
+    /// Stand-in macOS inserts when every physical display is gone. It is active and has no panel.
+    var isVirtual: Bool {
+        !isBuiltin && vendor == Self.virtualVendor && model == Self.virtualModel
+    }
+
+    /// Empty connector slot: offline, not built in, and 1×1 or smaller.
+    var isPhantom: Bool { !isBuiltin && !isOnline && width <= 1 }
+
+    var isLit: Bool { isActive && !isAsleep && !isVirtual }
+}
+
+private enum DisplayList {
+    typealias GetList = @convention(c) (
+        UInt32,
+        UnsafeMutablePointer<CGDirectDisplayID>?,
+        UnsafeMutablePointer<UInt32>?
+    ) -> CGError
+
+    static let getList: GetList? = {
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        if let symbol = dlsym(rtldDefault, "CGSGetDisplayList") {
+            return unsafeBitCast(symbol, to: GetList.self)
+        }
+        guard let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let symbol = dlsym(sky, "CGSGetDisplayList") else { return nil }
+        return unsafeBitCast(symbol, to: GetList.self)
+    }()
+
+    static func slots() -> [DisplaySlot] {
+        let ids = allIDs()
+        return ids.map(DisplaySlot.init).filter { !$0.isPhantom }
+    }
+
+    private static func allIDs() -> [CGDirectDisplayID] {
+        if let getList {
+            var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+            var count: UInt32 = 0
+            let rc = ids.withUnsafeMutableBufferPointer { buffer in
+                getList(32, buffer.baseAddress, &count)
+            }
+            if rc == .success, count > 0 {
+                return Array(ids.prefix(Int(count)))
+            }
+        }
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
+        return Array(ids.prefix(Int(count)))
+    }
+}
