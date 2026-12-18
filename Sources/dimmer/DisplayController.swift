@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import IOKit
 
 enum BrightnessMode {
     case ddc
@@ -48,6 +49,11 @@ final class DisplayController {
     private let ddcLock = NSLock()
     private var observing = false
     private let defaults = UserDefaults.standard
+    /// Display ids CoreGraphics reported as removed. Cleared if the display comes back.
+    private var removedIDs = Set<CGDirectDisplayID>()
+    /// Built-in ids we already tried to wake for the current "no external left" state.
+    private var suppressedWakeIDs = Set<CGDirectDisplayID>()
+    private var lidWakeTimer: Timer?
 
     func refresh(forceServices: Bool) {
         let online = NSScreen.screens.map { screen -> DisplayState in
@@ -77,6 +83,9 @@ final class DisplayController {
             return draft
         }
 
+        let present = coreGraphicsDisplayIDs()
+        removedIDs.subtract(present)
+
         var next: [DisplayState] = []
         var seen = Set<CGDirectDisplayID>()
         for var display in online {
@@ -91,7 +100,7 @@ final class DisplayController {
             }
             next.append(display)
         }
-        for existing in displays where !seen.contains(existing.id) && existing.power != .on {
+        for existing in displays where !seen.contains(existing.id) && existing.power != .on && !removedIDs.contains(existing.id) {
             next.append(existing)
         }
         displays = next
@@ -103,16 +112,25 @@ final class DisplayController {
         }
         assignServices()
         applyBrightness()
+        wakeBuiltinIfNoExternalRemains()
+    }
+
+    func noteDisplayRemoved(_ id: CGDirectDisplayID) {
+        removedIDs.insert(id)
     }
 
     func observeConfiguration() {
         guard !observing else { return }
         observing = true
         let pointer = Unmanaged.passUnretained(self).toOpaque()
-        CGDisplayRegisterReconfigurationCallback({ _, flags, userInfo in
+        CGDisplayRegisterReconfigurationCallback({ display, flags, userInfo in
             guard let userInfo, !flags.contains(.beginConfigurationFlag) else { return }
             let controller = Unmanaged<DisplayController>.fromOpaque(userInfo).takeUnretainedValue()
+            let removed = flags.contains(.removeFlag)
             DispatchQueue.main.async {
+                if removed {
+                    controller.noteDisplayRemoved(display)
+                }
                 controller.refresh(forceServices: true)
             }
         }, pointer)
@@ -223,6 +241,86 @@ final class DisplayController {
         let maxValue = max(display.maxBrightness, 1)
         let value = UInt16((display.level * Double(maxValue)).rounded())
         _ = writeVCP(display, command: VCP.brightness, value: min(value, maxValue))
+    }
+
+    /// When every external display is gone and the built-in panel is still off, turn it back on.
+    /// A display Dimmer itself switched off still counts as attached until CoreGraphics removes it.
+    private func wakeBuiltinIfNoExternalRemains() {
+        let present = coreGraphicsDisplayIDs()
+        let externalRemains = displays.contains { display in
+            guard !display.isBuiltin, !removedIDs.contains(display.id) else { return false }
+            if display.power != .on { return true }
+            return present.contains(display.id)
+        }
+        guard !externalRemains else {
+            suppressedWakeIDs.removeAll()
+            lidWakeTimer?.invalidate()
+            lidWakeTimer = nil
+            return
+        }
+        guard let index = displays.firstIndex(where: { $0.isBuiltin && $0.power != .on }) else {
+            lidWakeTimer?.invalidate()
+            lidWakeTimer = nil
+            return
+        }
+        let id = displays[index].id
+        guard !suppressedWakeIDs.contains(id) else { return }
+        if lidIsClosed() {
+            scheduleLidWake()
+            DebugLog.line("built-in display stays off until the lid opens")
+            return
+        }
+        DebugLog.line("no external displays remain, turning built-in display on")
+        powerOn(index: index)
+        if displays[index].id == id, displays[index].power != .on {
+            suppressedWakeIDs.insert(id)
+        }
+    }
+
+    private func scheduleLidWake() {
+        guard lidWakeTimer == nil else { return }
+        lidWakeTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            guard !self.lidIsClosed() else { return }
+            timer.invalidate()
+            self.lidWakeTimer = nil
+            self.wakeBuiltinIfNoExternalRemains()
+        }
+    }
+
+    private func lidIsClosed() -> Bool {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != IO_OBJECT_NULL else { return false }
+        defer { IOObjectRelease(service) }
+        guard let raw = IORegistryEntryCreateCFProperty(
+            service,
+            "AppleClamshellState" as CFString,
+            kCFAllocatorDefault,
+            0
+        ) else { return false }
+        let value = raw.takeRetainedValue() as AnyObject
+        guard let number = value as? NSNumber else { return false }
+        return number.intValue != 0
+    }
+
+    private func coreGraphicsDisplayIDs() -> Set<CGDirectDisplayID> {
+        var ids = Set(listedDisplayIDs(CGGetOnlineDisplayList))
+        ids.formUnion(listedDisplayIDs(CGGetActiveDisplayList))
+        ids.formUnion(NSScreen.screens.map(\.displayID))
+        return ids
+    }
+
+    private func listedDisplayIDs(
+        _ list: (UInt32, UnsafeMutablePointer<CGDirectDisplayID>?, UnsafeMutablePointer<UInt32>?) -> CGError
+    ) -> [CGDirectDisplayID] {
+        var count: UInt32 = 0
+        guard list(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard list(count, &ids, &count) == .success else { return [] }
+        return Array(ids.prefix(Int(count)))
     }
 
     private func powerOff(index: Int) {

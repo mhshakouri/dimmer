@@ -41,6 +41,8 @@ External brightness starts as DDC/CI VCP `0x10`. A failed Get VCP does not block
 
 The built-in display has no DDC power control. Turn Off disconnects it with `CGSConfigureDisplayEnabled`, and Turn On uses the same call. External displays still try VCP `0xD6` (`0x01` on, `0x04` off) when they are not hosting the menu bar. Turning off the menu-bar display, or a failed DDC power write, uses that CoreGraphics disconnect instead. The display stays in the menu as **Turn On**. **Turn Off** is disabled when that display is the only one still on. Software disconnect is undone on Quit. A crash or force-quit can leave a display disconnected until you reconnect the cable, change it in System Settings → Displays, or log out.
 
+If the built-in panel is off and every external display is then unplugged, Dimmer turns the built-in panel back on. A monitor that Dimmer turned off still counts as attached while it stays plugged in. When the lid is closed, Dimmer waits until the lid opens before enabling the panel.
+
 ## Credits
 
 Apple Silicon DDC/CI packet layout, checksum, and retry timing in `Sources/dimmer/DDC.swift`, and the software-brightness gamma scaling in `Sources/dimmer/SoftwareBrightness.swift`, are adapted from [MonitorControl](https://github.com/MonitorControl/MonitorControl) (MIT). The license is in `LICENSES/MonitorControl-MIT.txt`.
