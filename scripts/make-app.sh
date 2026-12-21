@@ -37,4 +37,14 @@ fi
 cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
 
 codesign --force --sign - "$APP"
+
+# Finder/LaunchServices can keep showing a cached icon-less bundle after a rebuild.
+if [ "$(uname -s)" = "Darwin" ]; then
+	touch "$APP"
+	LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+	if [ -x "$LSREGISTER" ]; then
+		"$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
+	fi
+fi
+
 echo "built $(pwd)/$APP"
