@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build app and DMG
+        run: ./scripts/make-dmg.sh
+
+      - name: Check icon, plist, and disk image
+        run: |
+          test -d Dimmer.app
+          test -f Dimmer.app/Contents/Resources/AppIcon.icns
+          test -f Dimmer.dmg
+          icon_file="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' Dimmer.app/Contents/Info.plist)"
+          test "$icon_file" = "AppIcon"
+          file Dimmer.app/Contents/Resources/AppIcon.icns
+          ls -l Dimmer.dmg Dimmer.app/Contents/Resources/AppIcon.icns
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dimmer.dmg
+          path: Dimmer.dmg
+          if-no-files-found: error

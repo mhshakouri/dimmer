@@ -12,7 +12,7 @@ swift build -c release
 open Dimmer.app
 ```
 
-`scripts/make-app.sh` builds the release binary, wraps it in `Dimmer.app` (`LSUIElement`), and ad-hoc signs it so macOS can remember Accessibility permission. The signature changes on every rebuild, so Accessibility has to be granted again after a rebuild.
+`scripts/make-app.sh` builds the release binary, wraps it in `Dimmer.app` (`LSUIElement`), generates `AppIcon.icns` from `Resources/AppIcon.png`, and ad-hoc signs the bundle so macOS can remember Accessibility permission. The signature changes on every rebuild, so Accessibility has to be granted again after a rebuild.
 
 ```sh
 ./scripts/make-dmg.sh
@@ -23,6 +23,21 @@ That builds the app and writes `Dimmer.dmg`. Open the disk image and drag Dimmer
 The app is ad-hoc signed and not notarized, so Gatekeeper blocks the first launch. Right-click `Dimmer.app` and choose Open, or allow it under System Settings → Privacy & Security → Open Anyway. After that, enable Dimmer under Accessibility.
 
 Quit from the menu. That also restores a display Dimmer disconnected in software, and restores the original gamma table.
+
+## Release
+
+`scripts/make-app.sh` builds `AppIcon.icns` from `Resources/AppIcon.png` with `sips` and `iconutil`, then copies it into `Dimmer.app`.
+
+Cut a release by pushing a version tag:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+Or open the **Release** workflow in the GitHub Actions tab, choose **Run workflow**, and enter the version. The workflow stamps `CFBundleShortVersionString` from the tag (without the leading `v`), builds `Dimmer.dmg` on macOS, and publishes a GitHub Release with `Dimmer.dmg`, `Dimmer.dmg.sha256`, and auto-generated notes.
+
+The published DMG is ad-hoc signed and not notarized. On first launch, right-click `Dimmer.app` and choose Open, or allow it under System Settings → Privacy & Security → Open Anyway.
 
 ## Accessibility
 

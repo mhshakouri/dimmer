@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release (for example 0.1.0 or v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            raw="$INPUT_VERSION"
+          else
+            raw="$REF_NAME"
+          fi
+          version="${raw#v}"
+          case "$version" in
+            ""|*[!0-9A-Za-z._-]*)
+              echo "invalid version: $raw" >&2
+              exit 1
+              ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Stamp CFBundleShortVersionString
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" Resources/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Resources/Info.plist
+
+      - name: Build DMG
+        run: ./scripts/make-dmg.sh
+
+      - name: Checksum
+        run: shasum -a 256 Dimmer.dmg > Dimmer.dmg.sha256
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          notes="$(cat <<'EOF'
+          The DMG is ad-hoc signed and not notarized. On first launch, right-click `Dimmer.app` and choose Open, or allow it under System Settings → Privacy & Security → Open Anyway.
+          EOF
+          )"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Dimmer.dmg Dimmer.dmg.sha256 --clobber
+          else
+            gh release create "$TAG" Dimmer.dmg Dimmer.dmg.sha256 \
+              --title "Dimmer $TAG" \
+              --generate-notes \
+              --notes "$notes"
+          fi
